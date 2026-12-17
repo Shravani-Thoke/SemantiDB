@@ -45,5 +45,9 @@ for profile in profiles:
     print("Analytical columns:", profile.analytical_columns)
     print("Warnings:", profile.warnings)
     print("Preview:", profile.preview)
+    print("Context candidates:", profile.context_candidates)
+    print("Table detection status:", profile.table_detection_status)
+    print("Table candidates:", profile.table_candidates)
+    print("Table regions:", profile.table_regions)
 
 print("\nIngestion profiling test completed!")

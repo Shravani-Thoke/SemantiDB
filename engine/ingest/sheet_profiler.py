@@ -7,7 +7,20 @@ from datetime import date, datetime
 from dateutil.parser import parse
 
 from engine.ingest.models import SheetProfile
+from engine.ingest.excel_metadata import read_merged_ranges
+from engine.ingest.context_detector import discover_context_candidates
 
+from engine.ingest.table_detector import (
+    discover_header_candidates,
+    detect_table_region,
+)
+
+from engine.llm.classifier import classify_candidates
+from engine.ingest.models import (
+    SheetProfile,
+    TableCandidateProfile,
+    TableRegionProfile,
+)
 
 MAX_SCAN_ROWS = 1000
 MAX_SCAN_COLUMNS = 50
@@ -217,6 +230,103 @@ def classify_structure(
     return "unknown"
 
 
+def detect_and_classify_tables(rows):
+    """
+    Discover all header candidates, classify them with Ollama,
+    and construct regions only from validated table headers.
+
+    Original candidates are retained even if classification fails.
+    """
+
+    candidates = discover_header_candidates(rows)
+
+    if not candidates:
+        return [], [], "success", None
+
+    result = classify_candidates(rows, candidates)
+
+    candidate_profiles = []
+
+    for index, candidate in enumerate(candidates):
+        candidate_id = f"candidate_{index + 1}"
+        classification = result["classifications"].get(candidate_id)
+
+        candidate_profiles.append(
+            TableCandidateProfile(
+                candidate_id=candidate_id,
+                header_row=candidate["header_row"],
+                column_indexes=candidate["column_indexes"],
+                score=candidate["score"],
+                classification=(
+                    classification.classification
+                    if classification else None
+                ),
+                confidence=(
+                    classification.confidence
+                    if classification else None
+                ),
+                reason=(
+                    classification.reason
+                    if classification else None
+                ),
+            )
+        )
+
+    if not result["success"]:
+        return (
+            candidate_profiles,
+            [],
+            "unavailable",
+            result["warning"],
+        )
+
+    confirmed = [
+        candidate
+        for candidate in candidate_profiles
+        if candidate.classification == "table_header"
+    ]
+
+    confirmed.sort(
+        key=lambda item: (
+            item.header_row,
+            item.column_indexes[0],
+        )
+    )
+
+    regions = []
+
+    for candidate in confirmed:
+        next_header = None
+        current_columns = set(candidate.column_indexes)
+
+        for other in confirmed:
+            if other.header_row <= candidate.header_row:
+                continue
+
+            if current_columns.intersection(other.column_indexes):
+                if next_header is None or other.header_row < next_header:
+                    next_header = other.header_row
+
+        region = detect_table_region(
+            rows=rows,
+            header_row=candidate.header_row,
+            column_indexes=candidate.column_indexes,
+            stop_before_row=next_header,
+        )
+
+        regions.append(
+            TableRegionProfile(
+                header_row=region.header_row,
+                first_data_row=region.first_data_row,
+                last_data_row=region.last_data_row,
+                column_indexes=region.column_indexes,
+                excluded_rows=region.excluded_rows,
+                warnings=region.warnings,
+            )
+        )
+
+    return candidate_profiles, regions, "success", None
+
 def profile_workbook(file_path: str):
     """Profile all worksheets in an Excel workbook."""
 
@@ -228,6 +338,8 @@ def profile_workbook(file_path: str):
     if path.suffix.lower() not in [".xlsx", ".xlsm"]:
         raise ValueError("Only .xlsx and .xlsm files are supported")
 
+    workbook_merged_ranges = read_merged_ranges(str(path))
+
     workbook = load_workbook(
         path,
         read_only=True,
@@ -238,6 +350,8 @@ def profile_workbook(file_path: str):
 
     try:
         for worksheet in workbook.worksheets:
+
+            merged_ranges = workbook_merged_ranges.get(worksheet.title, [])
 
             rows = [
                 list(row)
@@ -252,6 +366,16 @@ def profile_workbook(file_path: str):
                 row[:MAX_SCAN_COLUMNS]
                 for row in rows
             ]
+            context_candidates = discover_context_candidates(
+                rows,
+                merged_ranges
+            )
+            (
+                table_candidates,
+                table_regions,
+                table_detection_status,
+                table_warning,
+            ) = detect_and_classify_tables(rows)
 
             populated_rows = [
                 row for row in rows
@@ -263,7 +387,10 @@ def profile_workbook(file_path: str):
                     SheetProfile(
                         sheet_name=worksheet.title,
                         is_empty=True,
-                        warnings=["Worksheet is empty"]
+                        warnings=["Worksheet is empty"],
+                        table_candidates=table_candidates,
+                        table_regions=table_regions,
+                        table_detection_status=table_detection_status,
                     )
                 )
                 continue
@@ -277,7 +404,15 @@ def profile_workbook(file_path: str):
                         total_rows=len(populated_rows),
                         is_empty=False,
                         structure_type="descriptive_content",
-                        warnings=["No reliable header row detected"]
+                        warnings=[
+                        "No reliable header row detected",
+                        *([table_warning] if table_warning else []),
+                    ],
+                        context_candidates=context_candidates,
+                        table_candidates=table_candidates,
+                        table_regions=table_regions,
+                        table_detection_status=table_detection_status,
+                        table_warning=table_warning,
                     )
                 )
                 continue
@@ -387,8 +522,12 @@ def profile_workbook(file_path: str):
                     structure_type=structure_type,
                     preview=preview,
                     warnings=warnings,
-                    is_empty=False
-                )
+                    is_empty=False,
+                    context_candidates=context_candidates,
+                    table_candidates=table_candidates,
+                    table_regions=table_regions,
+                    table_detection_status=table_detection_status,
+                    )
             )
 
     finally:

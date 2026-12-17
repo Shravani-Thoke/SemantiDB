@@ -30,7 +30,28 @@ def test_table_region():
     assert result.first_data_row == 4
     assert result.last_data_row == 7
 
+def test_table_stops_before_next_header():
+    rows = [
+        ("Date", "Product", "Revenue"),
+        ("2026-12-01", "Laptop", 250000),
+        ("2026-12-02", "Mouse", 10000),
+        (None, None, None),
+        ("Region", "Manager", "Target"),
+        ("West", "Amit", 300000),
+        ("East", "Neha", 200000),
+    ]
+
+    result = detect_table_region(
+        rows,
+        header_row=1,
+        stop_before_row=5
+    )
+
+    assert result.first_data_row == 2
+    assert result.last_data_row == 3
+
+    print("Vertical table boundary test passed!")
+
 
 if __name__ == "__main__":
-    test_table_region()
-    print("\nTable detection test passed!")
+    test_table_stops_before_next_header()

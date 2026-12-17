@@ -4,6 +4,45 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+class TableCandidateProfile(BaseModel):
+    """A possible table header discovered by Python."""
+
+    candidate_id: str
+    header_row: int
+    column_indexes: list[int]
+    score: float
+
+    # Filled after Ollama classification.
+    classification: Literal[
+        "table_header",
+        "title",
+        "description",
+        "subtotal_or_summary",
+        "ambiguous",
+    ] | None = None
+
+    confidence: Literal[
+        "high",
+        "medium",
+        "low",
+    ] | None = None
+
+    reason: str | None = None
+
+
+class TableRegionProfile(BaseModel):
+    """Detected table boundaries and excluded rows."""
+
+    header_row: int
+    first_data_row: int | None = None
+    last_data_row: int | None = None
+    column_indexes: list[int] = Field(default_factory=list)
+    excluded_rows: list[dict[str, Any]] = Field(
+        default_factory=list
+    )
+    warnings: list[str] = Field(default_factory=list)
+
+
 class SheetProfile(BaseModel):
     sheet_name: str
 
@@ -37,6 +76,27 @@ class SheetProfile(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
     is_empty: bool = False
+
+    # Contextual content candidates
+    context_candidates: list[dict[str, Any]] = Field(
+        default_factory=list
+    )
+
+    # Multiple-table detection
+    table_candidates: list[TableCandidateProfile] = Field(
+        default_factory=list
+    )
+
+    table_regions: list[TableRegionProfile] = Field(
+        default_factory=list
+    )
+
+    table_detection_status: Literal[
+        "not_run",
+        "success",
+        "unavailable",
+        "failed",
+    ] = "not_run"
 
 
 class SheetRecommendation(BaseModel):
