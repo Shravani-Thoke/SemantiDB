@@ -10,6 +10,7 @@ from engine.ingest.models import SheetProfile
 from engine.ingest.excel_metadata import read_merged_ranges
 from engine.ingest.context_detector import discover_context_candidates
 
+from engine.ingest.reader import read_csv_rows
 from engine.ingest.table_detector import (
     discover_header_candidates,
     detect_table_region,
@@ -29,6 +30,7 @@ MAX_HEADER_CANDIDATES = 50
 
 def is_date(value):
     return isinstance(value, (date, datetime))
+
 
 
 def infer_type(values):
@@ -53,8 +55,18 @@ def infer_type(values):
             types.append("date")
 
         elif isinstance(value, str):
+            cleaned = value.strip()
+
+            # Check numeric strings before attempting date parsing.
             try:
-                parse(value.strip(), fuzzy=False)
+                float(cleaned)
+                types.append("numeric")
+                continue
+            except ValueError:
+                pass
+
+            try:
+                parse(cleaned, fuzzy=False)
                 types.append("date")
             except (ValueError, OverflowError, TypeError):
                 types.append("text")
@@ -409,6 +421,180 @@ def detect_and_classify_tables(rows):
 
     return candidate_profiles, regions, "success", None
 
+
+def profile_sheet_rows(rows, sheet_name, merged_ranges=None):
+    """Profile tabular rows independently of their source file format."""
+
+    rows = [
+        list(row[:MAX_SCAN_COLUMNS])
+        for row in rows[:MAX_SCAN_ROWS]
+    ]
+
+    merged_ranges = merged_ranges or []
+
+    context_candidates = discover_context_candidates(
+        rows,
+        merged_ranges
+    )
+
+    (
+        table_candidates,
+        table_regions,
+        table_detection_status,
+        table_warning,
+    ) = detect_and_classify_tables(rows)
+
+    populated_rows = [
+        row for row in rows
+        if any(is_populated(value) for value in row)
+    ]
+
+    if not populated_rows:
+        return SheetProfile(
+            sheet_name=sheet_name,
+            is_empty=True,
+            warnings=["Dataset is empty"],
+            table_candidates=table_candidates,
+            table_regions=table_regions,
+            table_detection_status=table_detection_status,
+        )
+
+    header_index, header_confidence = detect_header(rows)
+
+    if header_index is None:
+        warnings = ["No reliable header row detected"]
+
+        if table_warning:
+            warnings.append(table_warning)
+
+        return SheetProfile(
+            sheet_name=sheet_name,
+            total_rows=len(populated_rows),
+            is_empty=False,
+            structure_type="descriptive_content",
+            warnings=warnings,
+            context_candidates=context_candidates,
+            table_candidates=table_candidates,
+            table_regions=table_regions,
+            table_detection_status=table_detection_status,
+        )
+
+    header_values = rows[header_index]
+
+    column_indexes = [
+        index
+        for index in range(len(header_values))
+        if is_populated(header_values[index])
+    ]
+
+    column_names = make_unique_headers(
+        [header_values[index] for index in column_indexes],
+        column_indexes
+    )
+
+    warnings = []
+
+    if table_warning:
+        warnings.append(table_warning)
+
+    original_headers = [
+        str(header_values[index]).strip().lower()
+        for index in column_indexes
+        if is_populated(header_values[index])
+    ]
+
+    if len(set(original_headers)) < len(column_indexes):
+        warnings.append("Duplicate column headers detected")
+
+    raw_data_rows = rows[header_index + 1:]
+
+    data_rows = [
+        row for row in raw_data_rows
+        if any(is_populated(value) for value in row)
+    ]
+
+    if not data_rows:
+        warnings.append("No data rows found below the header")
+
+    column_values = {}
+
+    for index, name in zip(column_indexes, column_names):
+        column_values[name] = [
+            row[index] if index < len(row) else None
+            for row in data_rows
+        ]
+
+    column_types = {
+        name: infer_type(values)
+        for name, values in column_values.items()
+    }
+
+    analytical_columns = [
+        name
+        for name, data_type in column_types.items()
+        if data_type in ("numeric", "date")
+    ]
+
+    preview = []
+
+    for row in data_rows[:5]:
+        preview.append({
+            name: row[index] if index < len(row) else None
+            for index, name in zip(column_indexes, column_names)
+        })
+
+    non_empty_columns = sum(
+        1 for index in column_indexes
+        if any(
+            index < len(row) and is_populated(row[index])
+            for row in data_rows
+        )
+    )
+
+    total_cells = len(data_rows) * len(column_indexes)
+
+    non_empty_cells = sum(
+        1
+        for row in data_rows
+        for index in column_indexes
+        if index < len(row) and is_populated(row[index])
+    )
+
+    density = (
+        non_empty_cells / total_cells
+        if total_cells else 0.0
+    )
+
+    structure_type = classify_structure(
+        data_rows,
+        column_names,
+        column_types
+    )
+
+    return SheetProfile(
+        sheet_name=sheet_name,
+        total_rows=len(populated_rows),
+        total_columns=len(column_indexes),
+        non_empty_rows=len(populated_rows),
+        non_empty_columns=non_empty_columns,
+        data_density=round(density, 3),
+        header_row=header_index + 1,
+        header_confidence=header_confidence,
+        column_names=column_names,
+        column_types=column_types,
+        data_row_count=len(data_rows),
+        analytical_columns=analytical_columns,
+        structure_type=structure_type,
+        preview=preview,
+        warnings=warnings,
+        is_empty=False,
+        context_candidates=context_candidates,
+        table_candidates=table_candidates,
+        table_regions=table_regions,
+        table_detection_status=table_detection_status,
+    )
+
+
 def profile_workbook(file_path: str):
     """Profile all worksheets in an Excel workbook."""
 
@@ -432,8 +618,10 @@ def profile_workbook(file_path: str):
 
     try:
         for worksheet in workbook.worksheets:
-
-            merged_ranges = workbook_merged_ranges.get(worksheet.title, [])
+            merged_ranges = workbook_merged_ranges.get(
+                worksheet.title,
+                []
+            )
 
             rows = [
                 list(row)
@@ -444,175 +632,37 @@ def profile_workbook(file_path: str):
                 )
             ]
 
-            rows = [
-                row[:MAX_SCAN_COLUMNS]
-                for row in rows
-            ]
-            context_candidates = discover_context_candidates(
-                rows,
-                merged_ranges
-            )
-            (
-                table_candidates,
-                table_regions,
-                table_detection_status,
-                table_warning,
-            ) = detect_and_classify_tables(rows)
-
-            populated_rows = [
-                row for row in rows
-                if any(is_populated(value) for value in row)
-            ]
-
-            if not populated_rows:
-                profiles.append(
-                    SheetProfile(
-                        sheet_name=worksheet.title,
-                        is_empty=True,
-                        warnings=["Worksheet is empty"],
-                        table_candidates=table_candidates,
-                        table_regions=table_regions,
-                        table_detection_status=table_detection_status,
-                    )
-                )
-                continue
-
-            header_index, header_confidence = detect_header(rows)
-
-            if header_index is None:
-                profiles.append(
-                    SheetProfile(
-                        sheet_name=worksheet.title,
-                        total_rows=len(populated_rows),
-                        is_empty=False,
-                        structure_type="descriptive_content",
-                        warnings=[
-                        "No reliable header row detected",
-                        *([table_warning] if table_warning else []),
-                    ],
-                        context_candidates=context_candidates,
-                        table_candidates=table_candidates,
-                        table_regions=table_regions,
-                        table_detection_status=table_detection_status,
-                        table_warning=table_warning,
-                    )
-                )
-                continue
-
-            header_values = rows[header_index]
-
-            column_indexes = [
-                index
-                for index in range(len(header_values))
-                if is_populated(header_values[index])
-            ]
-
-            column_names = make_unique_headers(
-                [header_values[index] for index in column_indexes],
-                column_indexes
+            profile = profile_sheet_rows(
+                rows=rows,
+                sheet_name=worksheet.title,
+                merged_ranges=merged_ranges,
             )
 
-            warnings = []
-
-            if len(set(
-                str(header_values[index]).strip().lower()
-                for index in column_indexes
-                if is_populated(header_values[index])
-            )) < len(column_indexes):
-                warnings.append("Duplicate column headers detected")
-
-            raw_data_rows = rows[header_index + 1:]
-
-            # Ignore completely blank rows.
-            data_rows = [
-                row for row in raw_data_rows
-                if any(is_populated(value) for value in row)
-            ]
-
-            if not data_rows:
-                warnings.append("No data rows found below the header")
-
-            column_values = {}
-
-            for index, name in zip(column_indexes, column_names):
-                column_values[name] = [
-                    row[index] if index < len(row) else None
-                    for row in data_rows
-                ]
-
-            column_types = {
-                name: infer_type(values)
-                for name, values in column_values.items()
-            }
-
-            analytical_columns = [
-                name
-                for name, data_type in column_types.items()
-                if data_type in ("numeric", "date")
-            ]
-
-            preview = []
-
-            for row in data_rows[:5]:
-                preview.append({
-                    name: row[index] if index < len(row) else None
-                    for index, name in zip(column_indexes, column_names)
-                })
-
-            non_empty_columns = sum(
-                1 for index in column_indexes
-                if any(
-                    index < len(row) and is_populated(row[index])
-                    for row in data_rows
-                )
-            )
-
-            total_cells = len(data_rows) * len(column_indexes)
-
-            non_empty_cells = sum(
-                1
-                for row in data_rows
-                for index in column_indexes
-                if index < len(row) and is_populated(row[index])
-            )
-
-            density = (
-                non_empty_cells / total_cells
-                if total_cells else 0.0
-            )
-
-            structure_type = classify_structure(
-                data_rows,
-                column_names,
-                column_types
-            )
-
-            profiles.append(
-                SheetProfile(
-                    sheet_name=worksheet.title,
-                    total_rows=len(populated_rows),
-                    total_columns=len(column_indexes),
-                    non_empty_rows=len(populated_rows),
-                    non_empty_columns=non_empty_columns,
-                    data_density=round(density, 3),
-                    header_row=header_index + 1,
-                    header_confidence=header_confidence,
-                    column_names=column_names,
-                    column_types=column_types,
-                    data_row_count=len(data_rows),
-                    analytical_columns=analytical_columns,
-                    structure_type=structure_type,
-                    preview=preview,
-                    warnings=warnings,
-                    is_empty=False,
-                    context_candidates=context_candidates,
-                    table_candidates=table_candidates,
-                    table_regions=table_regions,
-                    table_detection_status=table_detection_status,
-                    )
-            )
+            profiles.append(profile)
 
     finally:
         workbook.close()
 
     return profiles
+
+
+def profile_csv(file_path: str):
+    """Profile a CSV file using the shared row-profiling engine."""
+
+    path = Path(file_path)
+
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {path}")
+
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Only .csv files are supported")
+
+    rows = read_csv_rows(str(path))
+
+    profile = profile_sheet_rows(
+        rows=rows,
+        sheet_name=path.stem,
+        merged_ranges=[],
+    )
+
+    return [profile]
