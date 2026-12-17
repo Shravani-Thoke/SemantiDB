@@ -229,6 +229,91 @@ def classify_structure(
 
     return "unknown"
 
+def build_table_region_profile(rows, region, candidate_profiles):
+    """Build data-quality metadata for one detected table region."""
+
+    # Match the exact header candidate, including its columns.
+    candidate = next(
+        (
+            item for item in candidate_profiles
+            if item.header_row == region.header_row
+            and item.column_indexes == region.column_indexes
+        ),
+        None,
+    )
+
+    header_values = rows[region.header_row - 1]
+
+    column_names = make_unique_headers(
+        [
+            header_values[index]
+            if index < len(header_values) else None
+            for index in region.column_indexes
+        ],
+        region.column_indexes,
+    )
+
+    # The detector stores excluded Excel row numbers as 1-based values.
+    excluded_row_numbers = {
+        item["row"]
+        for item in region.excluded_rows
+        if "row" in item
+    }
+
+    data_rows = []
+
+    if (
+        region.first_data_row is not None
+        and region.last_data_row is not None
+    ):
+        for excel_row in range(
+            region.first_data_row,
+            region.last_data_row + 1,
+        ):
+            if excel_row in excluded_row_numbers:
+                continue
+
+            data_rows.append(rows[excel_row - 1])
+
+    column_types = {}
+
+    for index, name in zip(region.column_indexes, column_names):
+        values = [
+            row[index] if index < len(row) else None
+            for row in data_rows
+        ]
+        column_types[name] = infer_type(values)
+
+    total_cells = len(data_rows) * len(region.column_indexes)
+
+    non_empty_cells = sum(
+        1
+        for row in data_rows
+        for index in region.column_indexes
+        if index < len(row) and is_populated(row[index])
+    )
+
+    data_density = (
+        non_empty_cells / total_cells
+        if total_cells else 0.0
+    )
+
+    return TableRegionProfile(
+        header_row=region.header_row,
+        first_data_row=region.first_data_row,
+        last_data_row=region.last_data_row,
+        column_indexes=region.column_indexes,
+        column_names=column_names,
+        column_types=column_types,
+        data_row_count=len(data_rows),
+        data_density=round(data_density, 3),
+        header_confidence=(
+            round(candidate.score / 100, 2)
+            if candidate else 0.0
+        ),
+        excluded_rows=region.excluded_rows,
+        warnings=region.warnings,
+    )
 
 def detect_and_classify_tables(rows):
     """
@@ -315,13 +400,10 @@ def detect_and_classify_tables(rows):
         )
 
         regions.append(
-            TableRegionProfile(
-                header_row=region.header_row,
-                first_data_row=region.first_data_row,
-                last_data_row=region.last_data_row,
-                column_indexes=region.column_indexes,
-                excluded_rows=region.excluded_rows,
-                warnings=region.warnings,
+            build_table_region_profile(
+                rows=rows,
+                region=region,
+                candidate_profiles=candidate_profiles,
             )
         )
 

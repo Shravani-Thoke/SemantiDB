@@ -30,17 +30,27 @@ class TableCandidateProfile(BaseModel):
     reason: str | None = None
 
 
+
 class TableRegionProfile(BaseModel):
-    """Detected table boundaries and excluded rows."""
+    """Detected table boundaries and table-specific profiling data."""
 
     header_row: int
     first_data_row: int | None = None
     last_data_row: int | None = None
+
     column_indexes: list[int] = Field(default_factory=list)
+    column_names: list[str] = Field(default_factory=list)
+    column_types: dict[str, str] = Field(default_factory=dict)
+
+    data_row_count: int = 0
+    data_density: float = 0.0
+    header_confidence: float = 0.0
+
     excluded_rows: list[dict[str, Any]] = Field(
         default_factory=list
     )
     warnings: list[str] = Field(default_factory=list)
+
 
 
 class SheetProfile(BaseModel):
