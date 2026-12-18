@@ -26,3 +26,6 @@ Thumbs.db
 *.sqlite
 *.sqlite3
 reports/
+
+# Local test datasets
+/test_data/

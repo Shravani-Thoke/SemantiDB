@@ -36,12 +36,18 @@ def read_csv_rows(file_path: str):
                 except csv.Error:
                     dialect = csv.excel
 
-                reader = csv.reader(file, dialect)
+                reader = csv.reader(file, dialect, strict=True)
 
-                rows = [
-                    row for row in reader
-                    if any(cell.strip() for cell in row)
-                ]
+                try:
+                    rows = [
+                        row for row in reader
+                        if any(cell.strip() for cell in row)
+                    ]
+                except csv.Error as error:
+                    raise ValueError(
+                        "Invalid CSV format. Please check the quotation marks and delimiters."
+                    ) from error
+
                 return rows
 
         except UnicodeDecodeError as error:
