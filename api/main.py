@@ -1,15 +1,30 @@
+
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.config import settings
 from api.routes.health import router as health_router
+from api.routes import ingestion
 
-from api.routes.ingestion import router as ingestion_router
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Remove expired or incomplete dataset sessions at startup.
+    removed_sessions = ingestion.session_manager.cleanup_expired_sessions()
+    print(
+        f"Session cleanup complete. Removed {removed_sessions} expired session(s)."
+    )
+
+    yield
+
 
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
-    description="Local-first conversational data analytics platform"
+    description="Local-first conversational data analytics platform",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -21,11 +36,12 @@ app.add_middleware(
 )
 
 app.include_router(health_router)
-app.include_router(ingestion_router)
+app.include_router(ingestion.router)
+
 
 @app.get("/")
 def root():
     return {
         "application": settings.APP_NAME,
-        "status": "running"
+        "status": "running",
     }

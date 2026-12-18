@@ -113,3 +113,48 @@ def test_access_refreshes_session_timeout(tmp_path):
     )
 
     assert manager._now() - refreshed_time < timedelta(minutes=1)
+
+
+def test_save_and_retrieve_profile_metadata(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Date,Product\n2026-12-01,Laptop\n",
+    )
+
+    profiles = [
+        {
+            "sheet_name": "sales",
+            "table_regions": [
+                {
+                    "header_row": 1,
+                    "column_indexes": [0, 1],
+                    "column_names": ["Date", "Product"],
+                }
+            ],
+        }
+    ]
+
+    manager.save_profile_metadata(
+        session["dataset_id"],
+        profiles,
+    )
+
+    saved_session = manager.get_session(session["dataset_id"])
+
+    assert saved_session["profiles"] == profiles
+
+
+def test_save_profile_metadata_rejects_unknown_session(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    try:
+        manager.save_profile_metadata(
+            "00000000-0000-0000-0000-000000000000",
+            [],
+        )
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("Expected FileNotFoundError")

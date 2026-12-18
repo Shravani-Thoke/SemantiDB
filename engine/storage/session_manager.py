@@ -106,6 +106,41 @@ class DatasetSessionManager:
             "original_path": original_path,
         }
 
+
+    def save_profile_metadata(
+        self,
+        dataset_id: str,
+        profiles: list[dict],
+    ) -> None:
+        """Save JSON-serializable profiling results in session metadata."""
+
+        # Validate the session and refresh its inactivity timer.
+        self.get_session(dataset_id)
+
+        session_dir = self._session_dir(dataset_id)
+        metadata_path = self._metadata_path(session_dir)
+
+        metadata = json.loads(
+            metadata_path.read_text(encoding="utf-8")
+        )
+
+        # Validate that profiles can be safely stored as JSON.
+        json.dumps(profiles)
+
+        metadata["profiles"] = profiles
+        metadata["last_accessed_at"] = self._now().isoformat()
+
+        temporary_path = session_dir / "metadata.tmp"
+
+        try:
+            temporary_path.write_text(
+                json.dumps(metadata, indent=2),
+                encoding="utf-8",
+            )
+            temporary_path.replace(metadata_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
     def close_session(self, dataset_id: str) -> bool:
         session_dir = self._session_dir(dataset_id)
 
