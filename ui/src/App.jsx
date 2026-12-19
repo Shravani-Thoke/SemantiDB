@@ -1,6 +1,11 @@
 
-import { useEffect, useState } from "react";
-import { checkBackendHealth, uploadDataset } from "./services/api";
+import { useEffect, useRef, useState } from "react";
+import {
+  checkBackendHealth,
+  uploadDataset,
+  loadSelectedTable,
+  closeDatasetSession,
+} from "./services/api";
 import "./App.css";
 
 function App() {
@@ -15,6 +20,11 @@ function App() {
   // User selections must remain empty until explicitly chosen.
   const [selectedSheet, setSelectedSheet] = useState(null);
   const [selectedTable, setSelectedTable] = useState(null);
+
+  const [selectedData, setSelectedData] = useState(null);
+  const [loadingTable, setLoadingTable] = useState(false);
+
+  const activeDatasetId = useRef(null);
 
   useEffect(() => {
     checkBackendHealth()
@@ -33,36 +43,82 @@ function App() {
   }
 
   async function handleUpload(event) {
-    event.preventDefault();
+  event.preventDefault();
 
-    if (!file) {
-      setError("Please select a dataset first.");
-      return;
-    }
-
-    setUploading(true);
-    setError("");
-    setResult(null);
-    setSelectedSheet(null);
-    setSelectedTable(null);
-
-    try {
-      const data = await uploadDataset(file);
-      setResult(data);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setUploading(false);
-    }
+  if (!file) {
+    setError("Please select a dataset first.");
+    return;
   }
+
+  setUploading(true);
+  setError("");
+  setSelectedSheet(null);
+  setSelectedTable(null);
+  setSelectedData(null);
+
+  // Remember the previous dataset session.
+  const previousDatasetId = activeDatasetId.current;
+
+  // Clear the previous result from the UI.
+  setResult(null);
+
+  try {
+    // Close the previous session before uploading a new dataset.
+    if (previousDatasetId) {
+      try {
+        await closeDatasetSession(previousDatasetId);
+        console.log("Previous dataset session closed.");
+        activeDatasetId.current = null;
+        const data = await uploadDataset(file);
+        setResult(data);
+        activeDatasetId.current = data.dataset_id;
+      } catch (cleanupError) {
+        console.warn(
+          "Could not close previous dataset session:",
+          cleanupError.message
+        );
+      }
+    }
+
+    // Upload and profile the new dataset.
+    const data = await uploadDataset(file);
+
+    setResult(data);
+    activeDatasetId.current = data.dataset_id;
+
+  } catch (err) {
+    setError(err.message);
+
+  } finally {
+    setUploading(false);
+  }
+}
 
   function handleSheetSelection(sheetName) {
     setSelectedSheet(sheetName);
     setSelectedTable(null);
   }
 
-  function handleTableSelection(candidateId) {
-    setSelectedTable(candidateId);
+  async function handleTableSelection(candidate) {
+    setSelectedTable(candidate.candidate_id);
+    setSelectedData(null);
+    setError("");
+    setLoadingTable(true);
+
+    try {
+      const data = await loadSelectedTable(result.dataset_id, {
+        sheet_name: selectedSheet,
+        header_row: candidate.header_row,
+        column_indexes: candidate.column_indexes,
+      });
+
+
+      setSelectedData(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingTable(false);
+    }
   }
   const activeProfile = result?.profiles.find(
     (profile) => profile.sheet_name === selectedSheet
@@ -170,8 +226,8 @@ function App() {
               return (
                 <article
                   className={`sheet-card ${selectedSheet === profile.sheet_name
-                      ? "selected"
-                      : ""
+                    ? "selected"
+                    : ""
                     }`}
                   key={profile.sheet_name}
                 >
@@ -242,12 +298,7 @@ function App() {
 
                     <button
                       type="button"
-                      onClick={() =>
-                        handleTableSelection(
-                          candidate.candidate_id
-                        )
-
-                      }
+                      onClick={() => handleTableSelection(candidate)}
                     >
                       {selectedTable === candidate.candidate_id
                         ? "Selected"
@@ -270,72 +321,45 @@ function App() {
 
           {selectedSheet && selectedTable && activeProfile && (
             <section className="table-preview">
-              <h3>Selected Table Preview</h3>
+              <h4>Selected table records</h4>
 
-              <p>
-                Worksheet: <strong>{selectedSheet}</strong>
-              </p>
+              {loadingTable && <p>Loading selected table...</p>}
 
-              <p>
-                Table: <strong>{selectedTable}</strong>
-              </p>
+              {selectedData && (
+                <>
+                  <p>Total records: {selectedData.row_count}</p>
 
-              {activeRegion && (
-                <div className="table-metadata">
-                  <p>Header row: {activeRegion.header_row}</p>
-                  <p>First data row: {activeRegion.first_data_row}</p>
-                  <p>Last data row: {activeRegion.last_data_row}</p>
-                  <p>Data rows: {activeRegion.data_row_count}</p>
-                </div>
-              )}
+                  <div className="preview-table-wrapper">
+                    <table>
+                      <thead>
+                        <tr>
+                          {selectedData.column_names.map((column) => (
+                            <th key={column}>{column}</th>
+                          ))}
+                        </tr>
+                      </thead>
 
-              <h4>Columns and inferred types</h4>
-
-              <table>
-                <thead>
-                  <tr>
-                    <th>Column</th>
-                    <th>Inferred type</th>
-                  </tr>
-                </thead>
-
-                <tbody>
-                  {(activeRegion?.column_names || []).map((column) => (
-                    <tr key={column}>
-                      <td>{column}</td>
-                      <td>{activeRegion.column_types[column]}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-
-              <h4>Sample records</h4>
-
-              <div className="preview-table-wrapper">
-                <table>
-                  <thead>
-                    <tr>
-                      {(activeProfile.preview[0]
-                        ? Object.keys(activeProfile.preview[0])
-                        : []
-                      ).map((column) => (
-                        <th key={column}>{column}</th>
-                      ))}
-                    </tr>
-                  </thead>
-
-                  <tbody>
-                    {activeProfile.preview.map((record, index) => (
-                      <tr key={index}>
-                        {Object.values(record).map((value, cellIndex) => (
-                          <td key={cellIndex}>{String(value ?? "")}</td>
+                      <tbody>
+                        {selectedData.rows.map((record, index) => (
+                          <tr key={index}>
+                            {selectedData.column_names.map((column) => (
+                              <td key={column}>
+                                {String(record[column] ?? "")}
+                              </td>
+                            ))}
+                          </tr>
                         ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {selectedData.warnings?.map((warning, index) => (
+                    <p className="warning-message" key={index}>
+                      {warning}
+                    </p>
+                  ))}
+                </>
+              )}</section>
           )}
 
         </section>

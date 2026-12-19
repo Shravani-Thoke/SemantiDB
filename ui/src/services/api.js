@@ -32,3 +32,40 @@ export async function uploadDataset(file) {
 
     return data;
 }
+export async function loadSelectedTable(datasetId, selection) {
+    const response = await fetch(
+        `${API_BASE_URL}/api/ingestion/${datasetId}/table`,
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify(selection),
+        }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.detail || "Failed to load selected table.");
+    }
+
+    return data;
+}
+
+export async function closeDatasetSession(datasetId) {
+    const response = await fetch(
+        `${API_BASE_URL}/api/ingestion/${datasetId}`,
+        {
+            method: "DELETE",
+        }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+        throw new Error(data.detail || "Failed to close dataset session.");
+    }
+
+    return data;
+}
