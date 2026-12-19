@@ -116,3 +116,28 @@ def test_stop_before_next_vertical_table(tmp_path):
 
     assert result["row_count"] == 2
     assert result["rows"][-1]["Product"] == "Mouse"
+
+def test_source_row_numbers_preserve_original_positions(tmp_path):
+    path = tmp_path / "sales.xlsx"
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Sales"
+
+    worksheet.append(["Title"])
+    worksheet.append(["Date", "Product", "Revenue"])
+    worksheet.append(["2026-01-01", "Laptop", 50000])
+    worksheet.append([None, None, None])
+    worksheet.append(["2026-01-02", "Mouse", 10000])
+
+    workbook.save(path)
+
+    result = load_selected_table(
+        file_path=str(path),
+        sheet_name="Sales",
+        header_row=2,
+        column_indexes=[0, 1, 2],
+    )
+
+    assert result["row_count"] == 2
+    assert result["source_row_numbers"] == [3, 5]

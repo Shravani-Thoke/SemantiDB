@@ -147,6 +147,7 @@ def load_selected_table(
     }
 
     data = []
+    source_row_numbers = []
 
     if region.first_data_row is not None and region.last_data_row is not None:
         for row_number in range(
@@ -166,10 +167,12 @@ def load_selected_table(
                 )
                 for name, index in zip(headers, column_indexes)
             })
+            source_row_numbers.append(row_number)
 
     return {
         "column_names": headers,
         "rows": data,
         "row_count": len(data),
+        "source_row_numbers": source_row_numbers,
         "warnings": region.warnings,
     }
