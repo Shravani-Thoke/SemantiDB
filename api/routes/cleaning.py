@@ -4,6 +4,16 @@ from threading import Lock
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, HTTPException
 
+import csv
+import io
+import re
+
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Response
+from openpyxl import Workbook
+
 from api.routes.ingestion import (
     TableSelectionRequest,
     get_selected_table_data,
@@ -54,6 +64,9 @@ class CleaningPreviewRequest(TableSelectionRequest):
 class CleaningApplyRequest(CleaningPreviewRequest):
     expected_working_version: int = Field(ge=0)
 
+class CleaningExportRequest(TableSelectionRequest):
+    format: Literal["csv", "xlsx"]
+    
 def _get_working_table_data(
     dataset_id: str,
     selection: TableSelectionRequest,
@@ -645,4 +658,118 @@ def validate_cleaning_result(
             status_code=404,
             detail="Dataset session not found or expired.",
         ) from error
-    
+@router.post("/{dataset_id}/export")
+def export_cleaned_data(
+    dataset_id: str,
+    request: CleaningExportRequest,
+):
+    try:
+        # Extract the table selection details.
+        selection = TableSelectionRequest.model_validate(
+            request.model_dump()
+        )
+
+        # Use the same lock as Apply, Undo, Redo and Reset.
+        apply_lock = _get_apply_lock(dataset_id, selection)
+
+        with apply_lock:
+
+            # Retrieve the current working copy.
+            session, table_data, working_state = _get_working_table_data(
+                dataset_id,
+                selection,
+            )
+
+            columns = table_data["column_names"]
+            rows = table_data["rows"]
+
+            # Create a safe output filename.
+            original_name = Path(
+                session["original_filename"]
+            ).stem
+
+            safe_name = re.sub(
+                r"[^A-Za-z0-9_-]+",
+                "_",
+                original_name,
+            ).strip("_") or "dataset"
+
+            filename = f"{safe_name}_cleaned.{request.format}"
+
+            # CSV export.
+            if request.format == "csv":
+
+                output = io.StringIO(newline="")
+
+                writer = csv.writer(output)
+
+                writer.writerow(columns)
+
+                for row in rows:
+                    writer.writerow([
+                        row.get(column)
+                        for column in columns
+                    ])
+
+                content = output.getvalue().encode("utf-8-sig")
+
+                media_type = "text/csv"
+
+            # Excel export.
+            else:
+
+                workbook = Workbook()
+                worksheet = workbook.active
+
+                worksheet.title = (
+                    re.sub(
+                        r"[\[\]:*?/\\]",
+                        "_",
+                        selection.sheet_name,
+                    )[:31] or "Cleaned Data"
+                )
+
+                worksheet.append(columns)
+
+                for row in rows:
+                    worksheet.append([
+                        row.get(column)
+                        for column in columns
+                    ])
+
+                output = io.BytesIO()
+
+                workbook.save(output)
+
+                content = output.getvalue()
+
+                media_type = (
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                )
+
+            return Response(
+                content=content,
+                media_type=media_type,
+                headers={
+                    "Content-Disposition": (
+                        f'attachment; filename="{filename}"'
+                    )
+                },
+            )
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
+
+    except FileNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset session not found or expired.",
+        ) from error
+        

@@ -1311,3 +1311,147 @@ def test_cleaning_validation_does_not_modify_working_state(monkeypatch):
     assert state["history"]["past"] == []
     assert state["history"]["future"] == []
 
+def test_cleaning_export_csv(monkeypatch):
+    import csv
+    import io
+
+    original_rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 750},
+    ]
+
+    fake_manager = FakeSessionManager()
+
+    def fake_get_selected_table_data(dataset_id, selection):
+        return (
+            {"original_filename": "sample.csv"},
+            {
+                "column_names": ["Product", "Revenue"],
+                "rows": original_rows,
+                "row_count": 2,
+                "source_row_numbers": [2, 3],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        cleaning, "get_selected_table_data",
+        fake_get_selected_table_data,
+    )
+    monkeypatch.setattr(
+        cleaning, "session_manager", fake_manager,
+    )
+
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/cleaning/test-dataset/export",
+        json={
+            "sheet_name": "Sheet1",
+            "header_row": 1,
+            "column_indexes": [0, 1],
+            "format": "csv",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert 'filename="sample_cleaned.csv"' in response.headers[
+        "content-disposition"
+    ]
+
+    exported_rows = list(
+        csv.reader(io.StringIO(response.content.decode("utf-8-sig")))
+    )
+
+    assert exported_rows == [
+        ["Product", "Revenue"],
+        ["Laptop", "1000"],
+        ["Mouse", "750"],
+    ]
+
+    state = next(iter(fake_manager.states.values()))
+
+    assert state["version"] == 0
+    assert state["rows"] == original_rows
+    assert state["history"]["past"] == []
+
+def test_cleaning_export_xlsx(monkeypatch):
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    original_rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 750},
+    ]
+
+    fake_manager = FakeSessionManager()
+
+    def fake_get_selected_table_data(dataset_id, selection):
+        return (
+            {"original_filename": "sample.csv"},
+            {
+                "column_names": ["Product", "Revenue"],
+                "rows": original_rows,
+                "row_count": 2,
+                "source_row_numbers": [2, 3],
+                "warnings": [],
+            },
+        )
+
+    monkeypatch.setattr(
+        cleaning, "get_selected_table_data",
+        fake_get_selected_table_data,
+    )
+    monkeypatch.setattr(
+        cleaning, "session_manager", fake_manager,
+    )
+
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/cleaning/test-dataset/export",
+        json={
+            "sheet_name": "Sheet1",
+            "header_row": 1,
+            "column_indexes": [0, 1],
+            "format": "xlsx",
+        },
+    )
+
+    assert response.status_code == 200
+    assert "spreadsheetml" in response.headers["content-type"]
+    assert 'filename="sample_cleaned.xlsx"' in response.headers[
+        "content-disposition"
+    ]
+
+    workbook = load_workbook(BytesIO(response.content))
+    worksheet = workbook.active
+
+    assert worksheet.title == "Sheet1"
+    assert list(worksheet.values) == [
+        ("Product", "Revenue"),
+        ("Laptop", 1000),
+        ("Mouse", 750),
+    ]
+
+def test_cleaning_export_rejects_invalid_format(monkeypatch):
+    fake_manager = FakeSessionManager()
+
+    monkeypatch.setattr(
+        cleaning, "session_manager", fake_manager,
+    )
+
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/cleaning/test-dataset/export",
+        json={
+            "sheet_name": "Sheet1",
+            "header_row": 1,
+            "column_indexes": [0, 1],
+            "format": "pdf",
+        },
+    )
+
+    assert response.status_code == 422
