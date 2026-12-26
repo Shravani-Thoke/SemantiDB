@@ -27,6 +27,78 @@ class TableSelectionRequest(BaseModel):
     header_row: int = Field(ge=1)
     column_indexes: list[int] = Field(min_length=1)
 
+def get_selected_table_data(
+    dataset_id: str,
+    selection: TableSelectionRequest,
+):
+    session = session_manager.get_session(dataset_id)
+
+    profiles = session.get("profiles")
+    if not profiles:
+        raise HTTPException(
+            status_code=409,
+            detail="Profiling metadata is unavailable for this dataset.",
+        )
+
+    profile = next(
+        (
+            item for item in profiles
+            if item["sheet_name"] == selection.sheet_name
+        ),
+        None,
+    )
+
+    if profile is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Selected worksheet does not exist.",
+        )
+
+    selected_region = next(
+        (
+            region for region in profile["table_regions"]
+            if (
+                region["header_row"] == selection.header_row
+                and region["column_indexes"] == selection.column_indexes
+            )
+        ),
+        None,
+    )
+
+    if selected_region is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Selected table does not match a detected table.",
+        )
+
+    stop_before_row = None
+    selected_columns = set(selection.column_indexes)
+
+    for region in profile["table_regions"]:
+        if (
+            region["header_row"] > selection.header_row
+            and selected_columns.intersection(region["column_indexes"])
+        ):
+            if (
+                stop_before_row is None
+                or region["header_row"] < stop_before_row
+            ):
+                stop_before_row = region["header_row"]
+
+    result = load_selected_table(
+        file_path=str(session["original_path"]),
+        sheet_name=(
+            selection.sheet_name
+            if session["file_extension"] != ".csv"
+            else None
+        ),
+        header_row=selection.header_row,
+        column_indexes=selection.column_indexes,
+        stop_before_row=stop_before_row,
+    )
+
+    return session, result
+
 @router.post("/upload")
 async def upload_dataset(file: UploadFile = File(...)):
     filename = Path(file.filename or "").name
@@ -133,79 +205,16 @@ async def upload_dataset(file: UploadFile = File(...)):
 
     finally:
         await file.close()
+
 @router.post("/{dataset_id}/table")
 async def load_dataset_table(
     dataset_id: str,
     selection: TableSelectionRequest,
 ):
     try:
-        session = session_manager.get_session(dataset_id)
-
-        profiles = session.get("profiles")
-        if not profiles:
-            raise HTTPException(
-                status_code=409,
-                detail="Profiling metadata is unavailable for this dataset.",
-            )
-
-        # Find the selected worksheet or CSV profile.
-        profile = next(
-            (
-                item for item in profiles
-                if item["sheet_name"] == selection.sheet_name
-            ),
-            None,
-        )
-
-        if profile is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Selected worksheet does not exist.",
-            )
-
-        # Validate the selection against detected table regions.
-        selected_region = next(
-            (
-                region for region in profile["table_regions"]
-                if (
-                    region["header_row"] == selection.header_row
-                    and region["column_indexes"] == selection.column_indexes
-                )
-            ),
-            None,
-        )
-
-        if selected_region is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Selected table does not match a detected table.",
-            )
-
-        # Find the next vertically stacked table sharing columns.
-        stop_before_row = None
-        selected_columns = set(selection.column_indexes)
-
-        for region in profile["table_regions"]:
-            if (
-                region["header_row"] > selection.header_row
-                and selected_columns.intersection(region["column_indexes"])
-            ):
-                if (
-                    stop_before_row is None
-                    or region["header_row"] < stop_before_row
-                ):
-                    stop_before_row = region["header_row"]
-
-        result = load_selected_table(
-            file_path=str(session["original_path"]),
-            sheet_name=(
-                selection.sheet_name
-                if session["file_extension"] != ".csv"
-                else None
-            ),
-            header_row=selection.header_row,
-            column_indexes=selection.column_indexes,
-            stop_before_row=stop_before_row,
+        session, result = get_selected_table_data(
+            dataset_id,
+            selection,
         )
 
         return {
@@ -228,13 +237,6 @@ async def load_dataset_table(
             status_code=404,
             detail="Dataset session not found or expired.",
         ) from error
-
-    except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid dataset ID or table selection.",
-        ) from error
-
 
 @router.delete("/{dataset_id}")
 async def close_dataset_session(dataset_id: str):

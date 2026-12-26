@@ -39,6 +39,9 @@ def recommend_cleaning_actions(report, rows=None):
             "issue_type": "missing_values",
             "column": column,
             "affected_row_indexes": row_indexes.copy(),
+            "execution_row_indexes": [
+                row_index - 1 for row_index in row_indexes
+            ],
             "affected_source_rows": source_rows.copy(),
             "action": "review_missing_values",
             "treatment_options": treatment_options,
@@ -77,9 +80,16 @@ def recommend_cleaning_actions(report, rows=None):
             "issue_type": "duplicate_rows",
             "column": None,
             "affected_row_indexes": group.copy(),
+            "execution_row_indexes": [
+                row_index - 1 for row_index in group
+            ],
             "affected_source_rows": source_rows.copy(),
             "retained_row_index": group[0] if group else None,
+            "retained_row_execution_index": group[0] - 1 if group else None,
             "rows_to_remove": group[1:].copy(),
+            "execution_rows_to_remove": [
+                row_index - 1 for row_index in group[1:]
+            ],
             "action": "review_duplicate_removal",
             "explanation": (
                 "Exact duplicate records were detected. "

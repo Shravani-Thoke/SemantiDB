@@ -1,7 +1,6 @@
 
 import json
-from datetime import timedelta
-
+from datetime import timedelta, datetime
 import pytest
 
 from engine.storage.session_manager import DatasetSessionManager
@@ -158,3 +157,311 @@ def test_save_profile_metadata_rejects_unknown_session(tmp_path):
         pass
     else:
         raise AssertionError("Expected FileNotFoundError")
+
+def test_save_and_retrieve_working_state(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    selection = {
+        "sheet_name": "sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    state = {
+        "version": 0,
+        "rows": [
+            {"Product": "Laptop", "Revenue": 1000}
+        ],
+        "source_row_numbers": [2],
+    }
+
+    manager.save_working_state(
+        session["dataset_id"],
+        selection,
+        state,
+    )
+
+    retrieved = manager.get_working_state(
+        session["dataset_id"],
+        selection,
+    )
+
+    assert retrieved == state
+
+
+def test_working_state_is_isolated_by_selection(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    first_selection = {
+        "sheet_name": "sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    second_selection = {
+        "sheet_name": "sales",
+        "header_row": 1,
+        "column_indexes": [0],
+    }
+
+    state = {
+        "version": 0,
+        "rows": [{"Product": "Laptop"}],
+        "source_row_numbers": [2],
+    }
+
+    manager.save_working_state(
+        session["dataset_id"],
+        first_selection,
+        state,
+    )
+
+    assert manager.get_working_state(
+        session["dataset_id"],
+        second_selection,
+    ) is None
+
+
+def test_working_state_preserves_excel_date_values(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.xlsx",
+        b"fake workbook bytes",
+    )
+
+    selection = {
+        "sheet_name": "Sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    state = {
+        "version": 0,
+        "rows": [
+            {
+                "Date": datetime(2026, 12, 22, 10, 30),
+                "Product": "Laptop",
+            }
+        ],
+        "source_row_numbers": [2],
+    }
+
+    manager.save_working_state(
+        session["dataset_id"],
+        selection,
+        state,
+    )
+
+    retrieved = manager.get_working_state(
+        session["dataset_id"],
+        selection,
+    )
+
+    assert retrieved == state
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {
+            "sheet_name": "Sales",
+            "header_row": 0,
+            "column_indexes": [0, 1],
+        },
+        {
+            "sheet_name": "Sales",
+            "header_row": 1,
+            "column_indexes": [],
+        },
+        {
+            "sheet_name": "Sales",
+            "header_row": 1,
+            "column_indexes": [0, 0],
+        },
+        {
+            "sheet_name": "",
+            "header_row": 1,
+            "column_indexes": [0, 1],
+        },
+    ],
+)
+def test_working_state_rejects_invalid_selection(tmp_path, selection):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    state = {
+        "version": 0,
+        "rows": [{"Product": "Laptop", "Revenue": 1000}],
+        "source_row_numbers": [2],
+    }
+
+    with pytest.raises(ValueError):
+        manager.save_working_state(
+            session["dataset_id"],
+            selection,
+            state,
+        )
+
+
+def test_working_state_rejects_mismatched_source_rows(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    selection = {
+        "sheet_name": "Sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    state = {
+        "version": 0,
+        "rows": [
+            {"Product": "Laptop", "Revenue": 1000},
+            {"Product": "Mouse", "Revenue": 500},
+        ],
+        "source_row_numbers": [2],
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="Rows and source row numbers must have equal lengths",
+    ):
+        manager.save_working_state(
+            session["dataset_id"],
+            selection,
+            state,
+        )
+def test_get_or_create_working_state_initializes_state(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    selection = {
+        "sheet_name": "Sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000}
+    ]
+    source_rows = [2]
+
+    state = manager.get_or_create_working_state(
+        session["dataset_id"],
+        selection,
+        rows,
+        source_rows,
+    )
+
+    assert state["version"] == 0
+    assert state["rows"] == rows
+    assert state["source_row_numbers"] == source_rows
+    assert state["dataset_id"] == session["dataset_id"]
+
+
+def test_get_or_create_working_state_does_not_overwrite_existing(
+    tmp_path,
+):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    selection = {
+        "sheet_name": "Sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    original_rows = [
+        {"Product": "Laptop", "Revenue": 1000}
+    ]
+
+    state = manager.get_or_create_working_state(
+        session["dataset_id"],
+        selection,
+        original_rows,
+        [2],
+    )
+
+    state["rows"][0]["Revenue"] = 750
+    state["version"] = 1
+
+    manager.save_working_state(
+        session["dataset_id"],
+        selection,
+        state,
+    )
+
+    retrieved = manager.get_or_create_working_state(
+        session["dataset_id"],
+        selection,
+        original_rows,
+        [2],
+    )
+
+    assert retrieved["version"] == 1
+    assert retrieved["rows"][0]["Revenue"] == 750
+
+
+def test_get_or_create_working_state_copies_initial_data(tmp_path):
+    manager = DatasetSessionManager(tmp_path)
+
+    session = manager.create_session(
+        "sales.csv",
+        b"Product,Revenue\nLaptop,1000\n",
+    )
+
+    selection = {
+        "sheet_name": "Sales",
+        "header_row": 1,
+        "column_indexes": [0, 1],
+    }
+
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000}
+    ]
+    source_rows = [2]
+
+    manager.get_or_create_working_state(
+        session["dataset_id"],
+        selection,
+        rows,
+        source_rows,
+    )
+
+    rows[0]["Revenue"] = 500
+    source_rows[0] = 99
+
+    retrieved = manager.get_working_state(
+        session["dataset_id"],
+        selection,
+    )
+
+    assert retrieved["rows"][0]["Revenue"] == 1000
+    assert retrieved["source_row_numbers"] == [2]

@@ -5,11 +5,91 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
+import hashlib
+from datetime import date, time
+from decimal import Decimal
+from copy import deepcopy
 
+from engine.cleaning.history_manager import initialize_history
 
 SESSION_ROOT = Path(tempfile.gettempdir()) / "SemantiDB" / "sessions"
 SESSION_TIMEOUT = timedelta(hours=24)
 
+def _encode_value(value):
+    """Convert supported Excel/Python values into JSON-safe values."""
+
+    if isinstance(value, datetime):
+        return {
+            "__semantidb_type__": "datetime",
+            "value": value.isoformat(),
+        }
+
+    if isinstance(value, date):
+        return {
+            "__semantidb_type__": "date",
+            "value": value.isoformat(),
+        }
+
+    if isinstance(value, time):
+        return {
+            "__semantidb_type__": "time",
+            "value": value.isoformat(),
+        }
+
+    if isinstance(value, Decimal):
+        return {
+            "__semantidb_type__": "decimal",
+            "value": str(value),
+        }
+
+    if isinstance(value, timedelta):
+        return {
+            "__semantidb_type__": "timedelta",
+            "value": value.total_seconds(),
+        }
+
+    if isinstance(value, dict):
+        return {
+            key: _encode_value(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, list):
+        return [_encode_value(item) for item in value]
+
+    return value
+
+
+def _decode_value(value):
+    """Restore supported Python values from JSON."""
+
+    if isinstance(value, dict):
+        value_type = value.get("__semantidb_type__")
+
+        if value_type == "datetime":
+            return datetime.fromisoformat(value["value"])
+
+        if value_type == "date":
+            return date.fromisoformat(value["value"])
+
+        if value_type == "time":
+            return time.fromisoformat(value["value"])
+
+        if value_type == "decimal":
+            return Decimal(value["value"])
+
+        if value_type == "timedelta":
+            return timedelta(seconds=value["value"])
+
+        return {
+            key: _decode_value(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, list):
+        return [_decode_value(item) for item in value]
+
+    return value
 
 class DatasetSessionManager:
     def __init__(self, storage_dir: Path | None = None):
@@ -114,7 +194,6 @@ class DatasetSessionManager:
     ) -> None:
         """Save JSON-serializable profiling results in session metadata."""
 
-        # Validate the session and refresh its inactivity timer.
         self.get_session(dataset_id)
 
         session_dir = self._session_dir(dataset_id)
@@ -124,7 +203,6 @@ class DatasetSessionManager:
             metadata_path.read_text(encoding="utf-8")
         )
 
-        # Validate that profiles can be safely stored as JSON.
         json.dumps(profiles)
 
         metadata["profiles"] = profiles
@@ -140,6 +218,225 @@ class DatasetSessionManager:
             temporary_path.replace(metadata_path)
         finally:
             temporary_path.unlink(missing_ok=True)
+
+    def _selection_id(self, selection: dict) -> str:
+        """Generate a deterministic ID for a selected table."""
+
+        required_keys = {
+            "sheet_name",
+            "header_row",
+            "column_indexes",
+        }
+
+        if not isinstance(selection, dict):
+            raise ValueError("Invalid table selection.")
+
+        if not required_keys.issubset(selection):
+            raise ValueError("Incomplete table selection.")
+
+        if (
+            not isinstance(selection["sheet_name"], str)
+            or not selection["sheet_name"].strip()
+        ):
+            raise ValueError("Invalid sheet name.")
+
+        if (
+            not isinstance(selection["header_row"], int)
+            or isinstance(selection["header_row"], bool)
+            or selection["header_row"] < 1
+        ):
+            raise ValueError("Invalid header row.")
+
+        if (
+            not isinstance(selection["column_indexes"], list)
+            or not selection["column_indexes"]
+            or any(
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or index < 0
+                for index in selection["column_indexes"]
+            )
+        ):
+            raise ValueError("Invalid column selection.")
+
+        if len(set(selection["column_indexes"])) != len(
+            selection["column_indexes"]
+        ):
+            raise ValueError("Duplicate column indexes are not allowed.")
+
+        normalized = {
+            "sheet_name": selection["sheet_name"],
+            "header_row": selection["header_row"],
+            "column_indexes": selection["column_indexes"],
+        }
+
+        encoded = json.dumps(
+            normalized,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _working_state_path(
+        self,
+        dataset_id: str,
+        selection: dict,
+    ) -> Path:
+        """Build the storage path for a selected table's working state."""
+
+        session_dir = self._session_dir(dataset_id)
+        selection_id = self._selection_id(selection)
+
+        return (
+            session_dir
+            / "working"
+            / selection_id
+            / "state.json"
+        )
+
+    def get_working_state(
+        self,
+        dataset_id: str,
+        selection: dict,
+    ) -> dict | None:
+        """Retrieve an existing working state, if available."""
+
+        self.get_session(dataset_id)
+
+        state_path = self._working_state_path(
+            dataset_id,
+            selection,
+        )
+
+        if not state_path.is_file():
+            return None
+
+        try:
+            stored = json.loads(
+                state_path.read_text(encoding="utf-8")
+            )
+
+            return _decode_value(stored)
+
+        except (json.JSONDecodeError, KeyError, TypeError) as error:
+            raise ValueError(
+                "Working dataset state is corrupted."
+            ) from error
+
+    def save_working_state(
+        self,
+        dataset_id: str,
+        selection: dict,
+        state: dict,
+    ) -> None:
+        """Persist working data atomically."""
+
+        self.get_session(dataset_id)
+
+        if not isinstance(state, dict):
+            raise ValueError("Working state must be a dictionary.")
+
+        if not isinstance(state.get("rows"), list):
+            raise ValueError("Working state rows must be a list.")
+
+        if not isinstance(state.get("source_row_numbers"), list):
+            raise ValueError(
+                "Source row numbers must be provided as a list."
+            )
+
+        if len(state["rows"]) != len(state["source_row_numbers"]):
+            raise ValueError(
+                "Rows and source row numbers must have equal lengths."
+            )
+
+        if (
+            not isinstance(state.get("version"), int)
+            or isinstance(state.get("version"), bool)
+            or state["version"] < 0
+        ):
+            raise ValueError("Invalid working state version.")
+
+        state_path = self._working_state_path(
+            dataset_id,
+            selection,
+        )
+
+        state_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        temporary_path = state_path.with_suffix(".tmp")
+
+        try:
+            encoded = _encode_value(state)
+
+            temporary_path.write_text(
+                json.dumps(encoded, indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
+
+            temporary_path.replace(state_path)
+
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def get_or_create_working_state(
+    self,
+    dataset_id: str,
+    selection: dict,
+    initial_rows: list,
+    source_row_numbers: list,
+) -> dict:
+        """
+        Retrieve the existing working state or initialize it
+        from the originally selected table.
+        """
+        existing_state = self.get_working_state(
+            dataset_id,
+            selection,
+        )
+
+        if existing_state is not None:
+            if "history" not in existing_state:
+                existing_state["history"] = initialize_history()
+
+                self.save_working_state(
+                    dataset_id,
+                    selection,
+                    existing_state,
+                )
+
+            return existing_state
+
+        if not isinstance(initial_rows, list):
+            raise ValueError("Initial rows must be a list.")
+
+        if not isinstance(source_row_numbers, list):
+            raise ValueError("Source row numbers must be a list.")
+
+        if len(initial_rows) != len(source_row_numbers):
+            raise ValueError(
+                "Rows and source row numbers must have equal lengths."
+            )
+
+        state = {
+            "dataset_id": dataset_id,
+            "selection": deepcopy(selection),
+            "version": 0,
+            "rows": deepcopy(initial_rows),
+            "source_row_numbers": deepcopy(source_row_numbers),
+            "history": initialize_history(),
+        }
+
+        self.save_working_state(
+            dataset_id,
+            selection,
+            state,
+        )
+
+        return deepcopy(state)
 
     def close_session(self, dataset_id: str) -> bool:
         session_dir = self._session_dir(dataset_id)

@@ -66,7 +66,7 @@ class CleaningApplyRequest(CleaningPreviewRequest):
 
 class CleaningExportRequest(TableSelectionRequest):
     format: Literal["csv", "xlsx"]
-    
+
 def _get_working_table_data(
     dataset_id: str,
     selection: TableSelectionRequest,
@@ -342,6 +342,7 @@ def apply_cleaning_actions(
                 "applied": bool(result["audit_log"]),
                 "audit_log": result["audit_log"],
                 "warnings": table_data.get("warnings", []),
+                "rows": working_state["rows"],
             }
 
     except HTTPException:
@@ -397,6 +398,8 @@ def undo_cleaning_action(
                     "message": "Nothing to undo. No previous cleaning operation exists.",
                     "working_version": working_state["version"],
                     "row_count": len(working_state["rows"]),
+                    "columns": table_data["column_names"],
+                    "rows": working_state["rows"],
                 }
 
             updated_history, restored_state = undo_result
@@ -425,6 +428,8 @@ def undo_cleaning_action(
                 "message": "Previous cleaning operation successfully undone.",
                 "working_version": updated_state["version"],
                 "row_count": len(updated_state["rows"]),
+                "columns": table_data["column_names"],
+                "rows": updated_state["rows"],
             }
 
     except HTTPException:
@@ -475,6 +480,8 @@ def redo_cleaning_action(
                     "message": "Nothing to redo. No previous undo operation exists.",
                     "working_version": working_state["version"],
                     "row_count": len(working_state["rows"]),
+                    "columns": table_data["column_names"],
+                    "rows": working_state["rows"],
                 }
 
             updated_history, restored_state = redo_result
@@ -503,6 +510,8 @@ def redo_cleaning_action(
                 "message": "Previously undone cleaning operation successfully redone.",
                 "working_version": updated_state["version"],
                 "row_count": len(updated_state["rows"]),
+                "columns": table_data["column_names"],
+                "rows": updated_state["rows"],
             }
 
     except HTTPException:
@@ -571,6 +580,8 @@ def reset_cleaning_changes(
                 "message": "Working dataset successfully restored to its original state.",
                 "working_version": updated_state["version"],
                 "row_count": len(updated_state["rows"]),
+                "columns": table_data["column_names"],
+                "rows": updated_state["rows"],
             }
 
     except HTTPException:
@@ -658,6 +669,7 @@ def validate_cleaning_result(
             status_code=404,
             detail="Dataset session not found or expired.",
         ) from error
+    
 @router.post("/{dataset_id}/export")
 def export_cleaned_data(
     dataset_id: str,

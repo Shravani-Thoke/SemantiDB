@@ -7,7 +7,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.config import settings
 from api.routes.health import router as health_router
 from api.routes import ingestion
-
+from api.routes import cleaning
+from api.routes.storage import router as storage_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -37,7 +38,8 @@ app.add_middleware(
 
 app.include_router(health_router)
 app.include_router(ingestion.router)
-
+app.include_router(cleaning.router)
+app.include_router(storage_router)
 
 @app.get("/")
 def root():
