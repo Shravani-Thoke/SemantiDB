@@ -316,3 +316,141 @@ def test_storage_reload_replaces_existing_table(
     ]
 
     assert updated_stored_rows != first_rows
+
+
+def test_storage_schema_retrieval_success(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+        {"Product": "Keyboard", "Revenue": 750},
+    ]
+
+    mock_working_data(
+        monkeypatch,
+        rows,
+        version=2,
+    )
+
+    # First load the dataset into DuckDB.
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+
+    assert load_response.status_code == 200
+
+    # Then retrieve its schema.
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/schema",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["message"] == (
+        "Dataset schema retrieved successfully."
+    )
+
+    schema = data["schema"]
+
+    assert schema["table_name"] == (
+        load_response.json()["storage"]["table_name"]
+    )
+    assert schema["dataset_id"] == DATASET_ID
+    assert schema["working_version"] == 2
+    assert schema["row_count"] == 3
+
+    assert schema["columns"] == [
+        {"name": "Product", "data_type": "VARCHAR"},
+        {"name": "Revenue", "data_type": "BIGINT"},
+    ]
+
+    # Schema response must not expose raw records.
+    assert "rows" not in schema
+    assert "data" not in schema
+
+
+def test_storage_schema_missing_table_returns_404(
+    storage_manager,
+):
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/schema",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+    )
+
+    assert response.status_code == 404
+
+    assert response.json()["detail"] == (
+        "Dataset has not been loaded into analytical storage."
+    )
+
+
+def test_storage_schema_uses_latest_loaded_version(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1200},
+        {"Product": "Mouse", "Revenue": 600},
+    ]
+
+    mock_working_data(
+        monkeypatch,
+        rows,
+        version=4,
+    )
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+
+    assert load_response.status_code == 200
+
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/schema",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+    )
+
+    assert response.status_code == 200
+
+    schema = response.json()["schema"]
+
+    assert schema["working_version"] == 4
+    assert schema["row_count"] == 2
+
+
+def test_storage_schema_rejects_invalid_selection(
+    storage_manager,
+):
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/schema",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 0),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+    )
+
+    assert response.status_code == 422

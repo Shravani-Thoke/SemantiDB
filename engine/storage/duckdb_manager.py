@@ -387,7 +387,7 @@ class DuckDBManager:
                 result = connection.execute(
                     """
                     SELECT dataset_id, working_version,
-                           row_count, column_names
+                        row_count, column_names
                     FROM _semantidb_metadata
                     WHERE table_name = ?
                     """,
@@ -403,12 +403,33 @@ class DuckDBManager:
                     else result[3]
                 )
 
+                schema_rows = connection.execute(
+                    """
+                    SELECT column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_name = ?
+                    ORDER BY ordinal_position
+                    """,
+                    [table_name],
+                ).fetchall()
+
+                column_types = {
+                    column_name: data_type
+                    for column_name, data_type in schema_rows
+                }
+
+                if len(column_types) != len(columns):
+                    raise ValueError(
+                        "Analytical table schema does not match metadata."
+                    )
+
                 return {
                     "table_name": table_name,
                     "dataset_id": result[0],
                     "working_version": result[1],
                     "row_count": result[2],
                     "columns": columns,
+                    "column_types": column_types,
                 }
 
             finally:

@@ -253,3 +253,42 @@ def test_leading_zero_strings_remain_varchar():
     values = ["001", "002"]
 
     assert DuckDBManager._infer_column_type(values) == "VARCHAR"
+
+
+def test_get_table_info_returns_column_types(manager):
+    manager.load_dataset(
+        table_name="semantic_schema_test",
+        columns=["Product", "Quantity", "Revenue"],
+        rows=[
+            {
+                "Product": "Laptop",
+                "Quantity": 5,
+                "Revenue": 250000.0,
+            },
+            {
+                "Product": "Mouse",
+                "Quantity": 10,
+                "Revenue": 5000.0,
+            },
+        ],
+        dataset_id="dataset_semantic_001",
+        working_version=2,
+    )
+
+    info = manager.get_table_info("semantic_schema_test")
+
+    assert info["dataset_id"] == "dataset_semantic_001"
+    assert info["working_version"] == 2
+    assert info["row_count"] == 2
+
+    assert info["columns"] == [
+        "Product",
+        "Quantity",
+        "Revenue",
+    ]
+
+    assert info["column_types"] == {
+        "Product": "VARCHAR",
+        "Quantity": "BIGINT",
+        "Revenue": "DOUBLE",
+    }
