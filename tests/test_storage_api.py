@@ -529,7 +529,6 @@ def test_semantic_build_success(
     assert summary["model_assisted_mappings"] == 0
     assert summary["unresolved_columns"] == 0
 
-
 def test_semantic_build_missing_table_returns_404(
     storage_manager,
 ):
@@ -550,7 +549,6 @@ def test_semantic_build_missing_table_returns_404(
         "Dataset has not been loaded into analytical storage."
     )
 
-
 def test_semantic_build_rejects_invalid_selection(
     storage_manager,
 ):
@@ -566,7 +564,6 @@ def test_semantic_build_rejects_invalid_selection(
     )
 
     assert response.status_code == 422
-
 
 def test_semantic_build_rejects_invalid_sample_size(
     monkeypatch,
@@ -719,4 +716,449 @@ def test_semantic_build_returns_503_when_ollama_fails(
     assert response.status_code == 503
     assert response.json()["detail"] == (
         "Local Ollama interpretation failed."
+    )
+
+
+def test_semantic_approval_success(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+        {"Product": "Keyboard", "Revenue": 750},
+    ]
+
+    mock_working_data(
+        monkeypatch,
+        rows,
+        version=1,
+    )
+
+    # Load dataset into DuckDB.
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    # Step 1: Build proposed semantic registry.
+    build_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={
+            "sample_size": 5,
+            "excluded_columns": [],
+            "timeout": 120,
+        },
+    )
+
+    assert build_response.status_code == 200
+
+    registry = build_response.json()["registry"]
+
+    assert registry is not None
+
+    # Step 2: Explicitly approve the proposed registry.
+    approval_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={
+            "registry": registry,
+        },
+    )
+
+    assert approval_response.status_code == 200
+
+    approval_data = approval_response.json()
+
+    assert approval_data["message"] == (
+        "Semantic registry approved and saved successfully."
+    )
+
+    assert approval_data["dataset_id"] == DATASET_ID
+    assert approval_data["registry_version"] == 1
+    assert approval_data["working_version"] == 1
+
+    assert approval_data["table_name"] == registry["identity"]["table_name"]
+
+
+@pytest.mark.parametrize(
+    "blocked_status",
+    ["needs_confirm", "flagged"],
+)
+def test_semantic_approval_rejects_unapproved_columns(
+    monkeypatch,
+    storage_manager,
+    blocked_status,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    build_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={},
+    )
+    assert build_response.status_code == 200
+
+    registry = build_response.json()["registry"]
+    assert registry is not None
+
+    registry["columns"][0]["status"] = blocked_status
+
+    approval_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={"registry": registry},
+    )
+
+    assert approval_response.status_code == 400
+    assert "approval blocked" in (
+        approval_response.json()["detail"].lower()
+    )
+
+
+def test_semantic_approval_rejects_stale_registry(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    build_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={},
+    )
+    assert build_response.status_code == 200
+
+    registry = build_response.json()["registry"]
+    assert registry is not None
+
+    # Simulate a stale proposal.
+    registry["identity"]["working_version"] = 0
+
+    approval_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={"registry": registry},
+    )
+
+    assert approval_response.status_code == 400
+    assert "stale" in approval_response.json()["detail"].lower()
+
+
+def test_semantic_approval_rejects_dataset_identity_mismatch(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    build_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={},
+    )
+    assert build_response.status_code == 200
+
+    registry = build_response.json()["registry"]
+    assert registry is not None
+
+    registry["identity"]["dataset_id"] = "another-dataset"
+
+    approval_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={"registry": registry},
+    )
+
+    assert approval_response.status_code == 400
+    assert "identity" in approval_response.json()["detail"].lower()
+
+
+def test_semantic_build_does_not_persist_registry(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={},
+    )
+
+    assert response.status_code == 200
+
+    table_name = response.json()["table_name"]
+
+    history = storage_manager.get_semantic_registry_versions(
+        DATASET_ID,
+        table_name,
+    )
+
+    assert history == []
+
+
+def test_semantic_version_history_returns_approved_versions(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    # Build proposal.
+    build_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={},
+    )
+    assert build_response.status_code == 200
+
+    registry = build_response.json()["registry"]
+    assert registry is not None
+
+    # Approve version 1.
+    approval_one = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={"registry": registry},
+    )
+    assert approval_one.status_code == 200
+    assert approval_one.json()["registry_version"] == 1
+
+    # Approve the same valid registry again to create version 2.
+    approval_two = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={"registry": registry},
+    )
+    assert approval_two.status_code == 200
+    assert approval_two.json()["registry_version"] == 2
+
+    # Retrieve history.
+    history_response = client.get(
+        f"/api/storage/{DATASET_ID}/semantic/versions",
+        params=selection_params,
+    )
+
+    assert history_response.status_code == 200
+
+    history = history_response.json()
+
+    assert history["dataset_id"] == DATASET_ID
+    assert history["total_versions"] == 2
+
+    versions = history["versions"]
+
+    assert [item["registry_version"] for item in versions] == [2, 1]
+    assert all(item["working_version"] == 1 for item in versions)
+
+
+def test_semantic_specific_version_retrieval(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    selection_params = [
+        ("sheet_name", "Sheet1"),
+        ("header_row", 1),
+        ("column_indexes", 0),
+        ("column_indexes", 1),
+    ]
+
+    build_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=selection_params,
+        json={},
+    )
+    assert build_response.status_code == 200
+
+    registry = build_response.json()["registry"]
+    assert registry is not None
+
+    approval_response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/approve",
+        params=selection_params,
+        json={"registry": registry},
+    )
+    assert approval_response.status_code == 200
+
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/semantic/versions/1",
+        params=selection_params,
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["dataset_id"] == DATASET_ID
+    assert data["registry_version"] == 1
+
+    saved_registry = data["registry"]["registry"]
+
+    assert saved_registry["identity"]["dataset_id"] == DATASET_ID
+    assert saved_registry["identity"]["working_version"] == 1
+
+    assert all(
+        "values" not in column
+        for column in saved_registry["columns"]
+    )
+
+def test_semantic_specific_version_not_found(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/semantic/versions/99",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == (
+        "Semantic registry version not found."
+    )
+
+def test_semantic_specific_version_rejects_zero(
+    storage_manager,
+):
+    response = client.get(
+        f"/api/storage/{DATASET_ID}/semantic/versions/0",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "Registry version must be at least 1."
     )

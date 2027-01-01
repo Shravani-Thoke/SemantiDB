@@ -23,6 +23,8 @@ from engine.semantic.semantic_builder import (
 
 from engine.semantic.ollama_interpreter import OllamaInterpreterError
 
+from engine.semantic.models import SemanticRegistry
+
 router = APIRouter(
     prefix="/api/storage",
     tags=["Storage"],
@@ -36,6 +38,9 @@ class SemanticBuildRequest(BaseModel):
     sample_size: int = Field(default=5, ge=1, le=20)
     excluded_columns: list[str] = Field(default_factory=list)
     timeout: int = Field(default=120, ge=10, le=300)
+
+class SemanticApprovalRequest(BaseModel):
+    registry: SemanticRegistry
 
 def get_table_selection(
     sheet_name: str,
@@ -261,4 +266,184 @@ def build_dataset_semantics(
         raise HTTPException(
             status_code=500,
             detail="Failed to build semantic registry.",
+        ) from error
+
+
+@router.post("/{dataset_id}/semantic/approve")
+def approve_dataset_semantics(
+    dataset_id: str,
+    request: SemanticApprovalRequest,
+    selection: TableSelectionRequest = Depends(get_table_selection),
+):
+    """
+    Explicitly approve and persist a semantic registry.
+
+    Approval is allowed only when the registry matches the
+    current analytical dataset and all column statuses are approved.
+    """
+
+    table_name = _generate_table_name(dataset_id, selection)
+
+    try:
+        registry = request.registry
+
+        # Ensure the submitted registry belongs to this dataset/table.
+        if (
+            registry.identity.dataset_id != dataset_id
+            or registry.identity.table_name != table_name
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Registry identity does not match the selected dataset.",
+            )
+
+        result = duckdb_manager.save_approved_semantic_registry(registry)
+
+        return {
+            "message": "Semantic registry approved and saved successfully.",
+            **result,
+        }
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        if str(error) == "Analytical table not found.":
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset has not been loaded into analytical storage.",
+            ) from error
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to approve semantic registry.",
+        ) from error
+
+
+@router.get("/{dataset_id}/semantic/versions")
+def get_dataset_semantic_versions(
+    dataset_id: str,
+    selection: TableSelectionRequest = Depends(get_table_selection),
+):
+    """
+    Retrieve approved semantic registry version history.
+    Does not expose raw representative/category values.
+    """
+
+    table_name = _generate_table_name(dataset_id, selection)
+
+    try:
+        table_info = duckdb_manager.get_table_info(table_name)
+
+        if table_info.get("dataset_id") != dataset_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Dataset identity does not match the selected table.",
+            )
+
+        versions = duckdb_manager.get_semantic_registry_versions(
+            dataset_id,
+            table_name,
+        )
+
+        return {
+            "dataset_id": dataset_id,
+            "table_name": table_name,
+            "total_versions": len(versions),
+            "versions": versions,
+        }
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        if str(error) == "Analytical table not found.":
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset has not been loaded into analytical storage.",
+            ) from error
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to retrieve semantic registry history.",
+        ) from error
+
+
+@router.get("/{dataset_id}/semantic/versions/{registry_version}")
+def get_dataset_semantic_version(
+    dataset_id: str,
+    registry_version: int,
+    selection: TableSelectionRequest = Depends(get_table_selection),
+):
+    """
+    Retrieve one specific approved semantic registry version.
+    """
+
+    if registry_version < 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Registry version must be at least 1.",
+        )
+
+    table_name = _generate_table_name(dataset_id, selection)
+
+    try:
+        table_info = duckdb_manager.get_table_info(table_name)
+
+        if table_info.get("dataset_id") != dataset_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Dataset identity does not match the selected table.",
+            )
+
+        registry = duckdb_manager.get_semantic_registry_version(
+            dataset_id,
+            table_name,
+            registry_version,
+        )
+
+        if registry is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Semantic registry version not found.",
+            )
+
+        return {
+            "dataset_id": dataset_id,
+            "table_name": table_name,
+            "registry_version": registry_version,
+            "registry": registry,
+        }
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        if str(error) == "Analytical table not found.":
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset has not been loaded into analytical storage.",
+            ) from error
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to retrieve semantic registry version.",
         ) from error

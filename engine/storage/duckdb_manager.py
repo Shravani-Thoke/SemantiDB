@@ -1,14 +1,14 @@
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta,timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import RLock
 import json
 import os
 import re
-
+from copy import deepcopy
 import duckdb
-
+from engine.semantic.schema_mapper import calculate_schema_fingerprint
 
 def get_database_directory() -> Path:
     """Return the permanent local application-data directory."""
@@ -458,6 +458,369 @@ class DuckDBManager:
                     dict(zip(columns, row))
                     for row in reader.fetchall()
                 ]
+
+            finally:
+                connection.close()
+
+    def _ensure_semantic_registry_table(self, connection) -> None:
+        """Create the append-only semantic registry history table."""
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS _semantidb_semantic_registries (
+                dataset_id VARCHAR NOT NULL,
+                table_name VARCHAR NOT NULL,
+                registry_version BIGINT NOT NULL,
+                working_version BIGINT NOT NULL,
+                schema_fingerprint VARCHAR NOT NULL,
+                registry_json JSON NOT NULL,
+                approved_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (dataset_id, table_name, registry_version)
+            )
+        """)
+
+    def save_approved_semantic_registry(self, registry) -> dict:
+        """
+        Persist an explicitly approved semantic registry.
+
+        Each approval creates a new immutable version.
+        Representative/category values are never persisted.
+
+        Dataset identity, working version and schema fingerprint
+        are validated inside the same transaction as the insert.
+        """
+
+        if hasattr(registry, "model_dump"):
+            registry_data = registry.model_dump(mode="json")
+        elif isinstance(registry, dict):
+            registry_data = deepcopy(registry)
+        else:
+            raise ValueError("Registry must be a dictionary or Pydantic model.")
+
+        identity = registry_data.get("identity")
+        columns = registry_data.get("columns")
+
+        if not isinstance(identity, dict):
+            raise ValueError("Registry identity is missing or invalid.")
+
+        if not isinstance(columns, list) or not columns:
+            raise ValueError("Registry must contain at least one semantic column.")
+
+        dataset_id = identity.get("dataset_id")
+        table_name = identity.get("table_name")
+        working_version = identity.get("working_version")
+        schema_fingerprint = identity.get("schema_fingerprint")
+
+        if (
+            not isinstance(dataset_id, str)
+            or not dataset_id.strip()
+            or not isinstance(schema_fingerprint, str)
+            or not schema_fingerprint.strip()
+        ):
+            raise ValueError("Registry identity is incomplete.")
+
+        if (
+            isinstance(working_version, bool)
+            or not isinstance(working_version, int)
+            or working_version < 0
+        ):
+            raise ValueError("Registry working_version is invalid.")
+
+        table_name = self._validate_identifier(table_name)
+
+        allowed_statuses = {"auto", "confirmed", "locked"}
+
+        for column in columns:
+            if not isinstance(column, dict):
+                raise ValueError("Registry contains an invalid column.")
+
+            if column.get("status") not in allowed_statuses:
+                raise ValueError(
+                    "Registry approval blocked: every column must have "
+                    "status auto, confirmed, or locked."
+                )
+
+            # Representative/category values are local evidence only.
+            column.pop("values", None)
+
+        with self._lock:
+            connection = self._connect()
+            transaction_started = False
+
+            try:
+                connection.execute("BEGIN TRANSACTION")
+                transaction_started = True
+
+                # 1. Verify that the dataset metadata table exists.
+                metadata_exists = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM information_schema.tables
+                    WHERE table_name = '_semantidb_metadata'
+                    """
+                ).fetchone()[0]
+
+                if not metadata_exists:
+                    raise ValueError("Analytical table not found.")
+
+                # 2. Retrieve current dataset identity and version.
+                result = connection.execute(
+                    """
+                    SELECT dataset_id, working_version, column_names
+                    FROM _semantidb_metadata
+                    WHERE table_name = ?
+                    """,
+                    [table_name],
+                ).fetchone()
+
+                if result is None:
+                    raise ValueError("Analytical table not found.")
+
+                current_dataset_id = result[0]
+                current_working_version = result[1]
+
+                current_columns = (
+                    json.loads(result[2])
+                    if isinstance(result[2], str)
+                    else result[2]
+                )
+
+                if current_dataset_id != dataset_id:
+                    raise ValueError(
+                        "Registry dataset ID does not match "
+                        "the current analytical table."
+                    )
+
+                if current_working_version != working_version:
+                    raise ValueError(
+                        "Registry is stale: working version does not match "
+                        "the current analytical table."
+                    )
+
+                # 3. Retrieve the actual physical table schema.
+                schema_rows = connection.execute(
+                    """
+                    SELECT column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_name = ?
+                    ORDER BY ordinal_position
+                    """,
+                    [table_name],
+                ).fetchall()
+
+                column_types = {
+                    column_name: data_type
+                    for column_name, data_type in schema_rows
+                }
+
+                if (
+                    len(column_types) != len(current_columns)
+                    or list(column_types.keys()) != current_columns
+                ):
+                    raise ValueError(
+                        "Analytical table schema does not match metadata."
+                    )
+
+                current_schema = {
+                    "columns": [
+                        {
+                            "name": column_name,
+                            "data_type": column_types[column_name],
+                        }
+                        for column_name in current_columns
+                    ]
+                }
+
+                current_fingerprint = calculate_schema_fingerprint(
+                    current_schema
+                )
+
+                if current_fingerprint != schema_fingerprint:
+                    raise ValueError(
+                        "Registry is stale: schema fingerprint does not match "
+                        "the current analytical table."
+                    )
+
+                # 4. Ensure the registry history table exists.
+                self._ensure_semantic_registry_table(connection)
+
+                # 5. Allocate the next registry version.
+                latest_version = connection.execute(
+                    """
+                    SELECT COALESCE(MAX(registry_version), 0)
+                    FROM _semantidb_semantic_registries
+                    WHERE dataset_id = ? AND table_name = ?
+                    """,
+                    [dataset_id, table_name],
+                ).fetchone()[0]
+
+                registry_version = latest_version + 1
+                approved_at = datetime.now(timezone.utc)
+
+                # 6. Persist the approved registry.
+                connection.execute(
+                    """
+                    INSERT INTO _semantidb_semantic_registries
+                    (
+                        dataset_id,
+                        table_name,
+                        registry_version,
+                        working_version,
+                        schema_fingerprint,
+                        registry_json,
+                        approved_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        dataset_id,
+                        table_name,
+                        registry_version,
+                        working_version,
+                        schema_fingerprint,
+                        json.dumps(registry_data),
+                        approved_at,
+                    ],
+                )
+
+                connection.execute("COMMIT")
+                transaction_started = False
+
+                return {
+                    "dataset_id": dataset_id,
+                    "table_name": table_name,
+                    "registry_version": registry_version,
+                    "working_version": working_version,
+                    "schema_fingerprint": schema_fingerprint,
+                    "approved_at": approved_at.isoformat(),
+                }
+
+            except Exception:
+                if transaction_started:
+                    try:
+                        connection.execute("ROLLBACK")
+                    except duckdb.Error:
+                        pass
+                raise
+
+            finally:
+                connection.close()
+
+    def get_semantic_registry_versions(
+        self,
+        dataset_id: str,
+        table_name: str,
+    ) -> list[dict]:
+        """Return approved registry version metadata, newest first."""
+
+        table_name = self._validate_identifier(table_name)
+
+        with self._lock:
+            connection = self._connect()
+
+            try:
+                table_exists = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM information_schema.tables
+                    WHERE table_name = '_semantidb_semantic_registries'
+                    """
+                ).fetchone()[0]
+
+                if not table_exists:
+                    return []
+
+                rows = connection.execute(
+                    """
+                    SELECT
+                        registry_version,
+                        working_version,
+                        schema_fingerprint,
+                        approved_at
+                    FROM _semantidb_semantic_registries
+                    WHERE dataset_id = ? AND table_name = ?
+                    ORDER BY registry_version DESC
+                    """,
+                    [dataset_id, table_name],
+                ).fetchall()
+
+                return [
+                    {
+                        "registry_version": row[0],
+                        "working_version": row[1],
+                        "schema_fingerprint": row[2],
+                        "approved_at": row[3].isoformat(),
+                    }
+                    for row in rows
+                ]
+
+            finally:
+                connection.close()
+
+    def get_semantic_registry_version(
+        self,
+        dataset_id: str,
+        table_name: str,
+        registry_version: int,
+    ) -> dict | None:
+        """Retrieve one previously approved semantic registry version."""
+
+        table_name = self._validate_identifier(table_name)
+
+        if (
+                not isinstance(registry_version, int)
+                or isinstance(registry_version, bool)
+                or registry_version < 1
+           ):
+            raise ValueError("Registry version must be a positive integer.")
+
+        with self._lock:
+            connection = self._connect()
+
+            try:
+                table_exists = connection.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM information_schema.tables
+                    WHERE table_name = '_semantidb_semantic_registries'
+                    """
+                ).fetchone()[0]
+
+                if not table_exists:
+                    return None
+
+                row = connection.execute(
+                    """
+                    SELECT
+                        working_version,
+                        schema_fingerprint,
+                        registry_json,
+                        approved_at
+                    FROM _semantidb_semantic_registries
+                    WHERE dataset_id = ?
+                        AND table_name = ?
+                        AND registry_version = ?
+                    """,
+                    [dataset_id, table_name, registry_version],
+                ).fetchone()
+
+                if row is None:
+                    return None
+
+                registry_data = (
+                    json.loads(row[2])
+                    if isinstance(row[2], str)
+                    else row[2]
+                )
+
+                return {
+                    "dataset_id": dataset_id,
+                    "table_name": table_name,
+                    "registry_version": registry_version,
+                    "working_version": row[0],
+                    "schema_fingerprint": row[1],
+                    "registry": registry_data,
+                    "approved_at": row[3].isoformat(),
+                }
 
             finally:
                 connection.close()
