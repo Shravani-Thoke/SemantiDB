@@ -4,6 +4,8 @@ import json
 
 from fastapi import APIRouter, HTTPException, Depends,Query
 
+from pydantic import BaseModel, Field
+
 from api.routes.ingestion import TableSelectionRequest
 from api.routes.cleaning import (
     _get_apply_lock,
@@ -14,6 +16,13 @@ from engine.storage.duckdb_manager import DuckDBManager
 
 from engine.semantic.schema_extractor import extract_schema
 
+from engine.semantic.semantic_builder import (
+    build_semantic_registry,
+    SemanticBuilderConfigurationError,
+)
+
+from engine.semantic.ollama_interpreter import OllamaInterpreterError
+
 router = APIRouter(
     prefix="/api/storage",
     tags=["Storage"],
@@ -21,6 +30,12 @@ router = APIRouter(
 
 # One manager instance shared by storage API requests.
 duckdb_manager = DuckDBManager()
+
+class SemanticBuildRequest(BaseModel):
+    model: str | None = None
+    sample_size: int = Field(default=5, ge=1, le=20)
+    excluded_columns: list[str] = Field(default_factory=list)
+    timeout: int = Field(default=120, ge=10, le=300)
 
 def get_table_selection(
     sheet_name: str,
@@ -157,4 +172,93 @@ def get_dataset_schema(
         raise HTTPException(
             status_code=500,
             detail="Failed to retrieve dataset schema.",
+        ) from error
+@router.post("/{dataset_id}/semantic/build")
+def build_dataset_semantics(
+    dataset_id: str,
+    request: SemanticBuildRequest,
+    selection: TableSelectionRequest = Depends(get_table_selection),
+):
+    """
+    Build a proposed semantic registry for the selected DuckDB dataset.
+
+    Does not modify the dataset or persist the semantic registry.
+    """
+
+    table_name = _generate_table_name(dataset_id, selection)
+
+    try:
+        table_info = duckdb_manager.get_table_info(table_name)
+
+        if table_info.get("dataset_id") != dataset_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Dataset identity does not match the selected table.",
+            )
+
+        result = build_semantic_registry(
+            storage_manager=duckdb_manager,
+            table_info=table_info,
+            model=request.model,
+            sample_size=request.sample_size,
+            excluded_columns=request.excluded_columns,
+            timeout=request.timeout,
+        )
+
+        registry = result["registry"]
+        validation = result["validation"]
+
+        return {
+            "message": "Semantic analysis completed.",
+            "dataset_id": dataset_id,
+            "table_name": table_name,
+
+            "registry": (
+                registry.model_dump(mode="json")
+                if registry is not None
+                else None
+            ),
+
+            "unresolved_columns": result["unresolved_columns"],
+
+            "validation": (
+                validation.model_dump(mode="json")
+                if validation is not None
+                else None
+            ),
+
+            "summary": result["summary"],
+        }
+
+    except HTTPException:
+        raise
+
+    except SemanticBuilderConfigurationError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error),
+        ) from error
+
+    except OllamaInterpreterError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Local Ollama interpretation failed.",
+        ) from error
+
+    except ValueError as error:
+        if str(error) == "Analytical table not found.":
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset has not been loaded into analytical storage.",
+            ) from error
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        ) from error
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to build semantic registry.",
         ) from error

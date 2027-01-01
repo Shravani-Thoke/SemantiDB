@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from api.main import app
 from api.routes import storage
 from engine.storage.duckdb_manager import DuckDBManager
+from engine.semantic.ollama_interpreter import OllamaInterpreterError
 
 
 client = TestClient(app)
@@ -454,3 +455,268 @@ def test_storage_schema_rejects_invalid_selection(
     )
 
     assert response.status_code == 422
+
+
+def test_semantic_build_success(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+        {"Product": "Keyboard", "Revenue": 750},
+    ]
+
+    mock_working_data(
+        monkeypatch,
+        rows,
+        version=1,
+    )
+
+    # Load the dataset into DuckDB first.
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+
+    assert load_response.status_code == 200
+
+    # Build semantic registry.
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={
+            "sample_size": 5,
+            "excluded_columns": [],
+            "timeout": 120,
+        },
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["message"] == "Semantic analysis completed."
+    assert data["dataset_id"] == DATASET_ID
+
+    registry = data["registry"]
+
+    assert registry is not None
+    assert registry["identity"]["dataset_id"] == DATASET_ID
+    assert registry["identity"]["working_version"] == 1
+
+    mapped_names = {
+        column["name"]
+        for column in registry["columns"]
+    }
+
+    assert mapped_names == {"Product", "Revenue"}
+
+    assert data["unresolved_columns"] == []
+    assert data["validation"]["is_valid"] is True
+    assert data["validation"]["errors"] == []
+
+    summary = data["summary"]
+
+    assert summary["total_columns"] == 2
+    assert summary["mapped_columns"] == 2
+    assert summary["deterministic_mappings"] == 2
+    assert summary["model_assisted_mappings"] == 0
+    assert summary["unresolved_columns"] == 0
+
+
+def test_semantic_build_missing_table_returns_404(
+    storage_manager,
+):
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={},
+    )
+
+    assert response.status_code == 404
+
+    assert response.json()["detail"] == (
+        "Dataset has not been loaded into analytical storage."
+    )
+
+
+def test_semantic_build_rejects_invalid_selection(
+    storage_manager,
+):
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 0),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={},
+    )
+
+    assert response.status_code == 422
+
+
+def test_semantic_build_rejects_invalid_sample_size(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+    ]
+
+    mock_working_data(monkeypatch, rows)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+
+    assert load_response.status_code == 200
+
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={
+            "sample_size": 0,
+        },
+    )
+
+    assert response.status_code == 422
+
+def test_semantic_build_does_not_expose_representative_samples(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+        {"Product": "Keyboard", "Revenue": 750},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={"sample_size": 5},
+    )
+
+    assert response.status_code == 200
+
+    # Representative sample values must not appear in the API response.
+    assert "Laptop" not in response.text
+    assert "Mouse" not in response.text
+    assert "Keyboard" not in response.text
+
+    # Semantic analysis must not change the dataset.
+    table_name = response.json()["table_name"]
+    stored_rows = read_table(storage_manager.database_path, table_name)
+
+    assert stored_rows == [
+        ("Keyboard", 750),
+        ("Laptop", 1000),
+        ("Mouse", 500),
+    ]
+
+def test_semantic_build_rejects_dataset_identity_mismatch(
+    monkeypatch,
+    storage_manager,
+):
+    monkeypatch.setattr(
+        storage.duckdb_manager,
+        "get_table_info",
+        lambda table_name: {
+            "table_name": table_name,
+            "dataset_id": "another-dataset",
+            "working_version": 1,
+            "row_count": 1,
+            "columns": ["Product", "Revenue"],
+            "column_types": ["VARCHAR", "BIGINT"],
+        },
+    )
+
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == (
+        "Dataset identity does not match the selected table."
+    )
+
+def test_semantic_build_returns_503_when_ollama_fails(
+    monkeypatch,
+    storage_manager,
+):
+    rows = [
+        {"Product": "Laptop", "Revenue": 1000},
+        {"Product": "Mouse", "Revenue": 500},
+    ]
+
+    mock_working_data(monkeypatch, rows, version=1)
+
+    load_response = client.post(
+        f"/api/storage/{DATASET_ID}/load",
+        json=SELECTION,
+    )
+    assert load_response.status_code == 200
+
+    def raise_ollama_error(**kwargs):
+        raise OllamaInterpreterError("Simulated Ollama failure.")
+
+    monkeypatch.setattr(
+        storage,
+        "build_semantic_registry",
+        raise_ollama_error,
+    )
+
+    response = client.post(
+        f"/api/storage/{DATASET_ID}/semantic/build",
+        params=[
+            ("sheet_name", "Sheet1"),
+            ("header_row", 1),
+            ("column_indexes", 0),
+            ("column_indexes", 1),
+        ],
+        json={},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Local Ollama interpretation failed."
+    )
